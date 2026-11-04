@@ -4,9 +4,18 @@ echo "[PLC Bot] GitHub에서 최신 코드 받는 중..."
 git pull origin master 2>&1 || echo "[PLC Bot] git pull 실패, 기존 버전으로 실행"
 pip install -q --no-cache-dir -r requirements.txt 2>&1 || echo "[PLC Bot] 패키지 설치 확인 실패"
 cp "표지.png" cover.png 2>/dev/null || true
-if [ -f docker/fonts.conf ]; then
-    cp docker/fonts.conf /etc/fonts/local.conf 2>/dev/null && fc-cache -f >/dev/null 2>&1 || true
+
+# 미리보기용 실제 글꼴: upload_fonts.ps1이 NAS data/fonts 에 올린 파일을 설치
+if [ -d /app/data/fonts ]; then
+    mkdir -p /usr/local/share/fonts/plc
+    cp -f /app/data/fonts/* /usr/local/share/fonts/plc/ 2>/dev/null || true
+    echo "[PLC Bot] extra fonts: $(ls /usr/local/share/fonts/plc 2>/dev/null | wc -l) files"
 fi
+if [ -f docker/fonts.conf ]; then
+    cp docker/fonts.conf /etc/fonts/local.conf 2>/dev/null || true
+fi
+fc-cache -f >/dev/null 2>&1 || true
+
 command -v soffice >/dev/null 2>&1 || echo "[PLC Bot] LibreOffice 없음 → 비교 이미지 없이 동작 (deploy_nas.ps1 재실행 필요)"
 echo "[PLC Bot] 봇 시작..."
 exec python telegram_bot.py

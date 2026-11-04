@@ -16,6 +16,9 @@ analyze_deep.py
 analyze_final.py
 extract_images.py
 
+# 글꼴 파일 (upload_fonts.ps1로 NAS에만 올림, 저장소에는 넣지 않음)
+fonts/
+
 # Python 캐시
 __pycache__/
 *.pyc

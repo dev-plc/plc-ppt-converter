@@ -46,6 +46,7 @@ python convert_pptx.py input.pptx output.pptx --png
 - build_after()는 (슬라이드 수, slide_map)을 반환 — slide_map[i] = 원본 i+1번의 변환 슬라이드 번호들
 - preview.py가 LibreOffice로 원본·변환 슬라이드를 JPG로 렌더 → 봇이 짝지어 전송
 - 코드만 바뀌면 update_nas.ps1, Dockerfile(apt 패키지)이 바뀌면 deploy_nas.ps1 재실행
+- 미리보기 글꼴: upload_fonts.ps1 → NAS data/fonts → entrypoint가 설치. fonts.conf는 accept(실제 글꼴 우선, 없으면 Noto CJK)
 
 ## 개발 기록 (옵시디언 연동)
 
