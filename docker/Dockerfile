@@ -20,6 +20,7 @@ RUN cp 표지.png cover.png
 # 미리보기용 글꼴 대체 설정
 RUN cp docker/fonts.conf /etc/fonts/local.conf && fc-cache -f
 
-RUN chmod +x docker/entrypoint.sh
+# 파일 권한 차이를 git 변경으로 보지 않게 (entrypoint는 sh로 실행하므로 chmod 불필요)
+RUN git config core.fileMode false
 
 CMD ["/bin/sh", "docker/entrypoint.sh"]
