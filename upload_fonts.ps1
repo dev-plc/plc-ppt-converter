@@ -1,5 +1,5 @@
 ﻿# 미리보기용 글꼴 업로드 (PowerShell: .\upload_fonts.ps1)
-# PC에 설치된 국립박물관문화재단클래식·Noto Sans KR 글꼴을 NAS로 보내
+# PC에 설치된 국립박물관문화재단클래식·Noto Sans KR·고운바탕 글꼴을 NAS로 보내
 # 텔레그램 비교 이미지도 실제 글꼴로 그리게 합니다.
 # 글꼴 파일은 GitHub에 올리지 않고 NAS(data/fonts)에만 저장합니다.
 # 글꼴이 PC 기본 위치에 없으면 프로젝트 폴더에 fonts 폴더를 만들고 파일을 넣으세요.
@@ -35,7 +35,7 @@ $dirs = @(
     "$env:WINDIR\Fonts",
     (Join-Path $PSScriptRoot "fonts")
 )
-$patterns = @("국립박물관문화재단클래식*", "NotoSansKR*", "Noto Sans KR*")
+$patterns = @("국립박물관문화재단클래식*", "NotoSansKR*", "Noto Sans KR*", "GowunBatang*", "Gowun Batang*")
 $found = @()
 foreach ($d in $dirs) {
     if (-not (Test-Path $d)) { continue }

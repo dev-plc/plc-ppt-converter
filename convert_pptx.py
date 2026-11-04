@@ -12,6 +12,8 @@ import io
 import re
 import os
 import argparse
+import itertools
+import math
 
 from PIL import Image
 from pptx import Presentation
@@ -37,13 +39,15 @@ SLIDE_H = Inches(7.5)
 # ── 폰트 ─────────────────────────────────────────────────────────────────────
 FONT_CLASSIC_MED  = "국립박물관문화재단클래식 Medium"   # 제목·표지
 FONT_NOTO         = "Noto Sans KR"
+FONT_PASTOR       = "Gowun Batang"   # 고운바탕 (표지 목사님 이름)
 
 # ── 본문/제목 레이아웃 (인치·pt) ──────────────────────────────────────────────
 BODY_PT_MAX   = 32      # 완성샘플 본문 크기
-BODY_PT_MIN   = 28      # 이 크기로도 안 들어갈 때만 슬라이드 분리
+BODY_PT_MIN   = 32      # 직접 작업 방식: 글자 크기는 고정, 넘치면 슬라이드를 나눈다
 LINE_RATIO    = 1.28    # 줄 간격 = 글자 크기 × 1.28 (샘플: 32pt → 41pt)
 MIN_GAP_RATIO = 0.25    # 불렛 사이 최소 간격 (줄 간격 대비)
-MAX_GAP_RATIO = 2.2     # 불렛 사이 최대 간격
+MAX_GAP_RATIO = 1.2     # 불렛 사이 최대 간격 (직접 작업: 약 1줄)
+TOP_OFFSET_MAX = 0.35   # 내용이 적을 때 본문 시작을 내리는 최대 폭(인치) — 위쪽 정렬 유지
 
 HEAD_PT       = 38      # 제목 크기
 HEAD_LINE_PT  = 40      # 제목 줄 간격
@@ -199,9 +203,6 @@ def parse_title_slide(slide):
 
 
 _BULLET_PREFIX_RE = re.compile(r'^[\-–—•·▪◦●○■□➢►✓※]\s*')
-# 이 글자로 끝나는 문단은 문장이 이어지는 것으로 보고 다음 문단과 한 불렛으로 합친다
-# (완성샘플: "…상징하며," + "가나안 정복은…" → 한 불렛)
-_CONTINUATION_ENDINGS = (',', '，', '는', '며', '를')
 
 def _join_runs(runs: list) -> list:
     """인접한 같은 색 run 병합, 빈 run 제거."""
@@ -248,17 +249,21 @@ def _para_runs(para) -> list:
         return []
     return runs
 
+def _para_lines(para) -> list:
+    """단락을 <a:br> 기준으로 나눈 줄 목록 (빈 줄 제외)."""
+    lines, cur = [], ''
+    for child in para._p:
+        tag = child.tag.split('}')[-1]
+        if tag in ('r', 'fld'):
+            cur += child.findtext(f'{_A}t') or ''
+        elif tag == 'br':
+            lines.append(cur)
+            cur = ''
+    lines.append(cur)
+    return [t for t in (re.sub(r'\s+', ' ', l).strip() for l in lines) if t]
+
 def _bullet_full_text(bullet: list) -> str:
     return ''.join(r['text'] for r in bullet)
-
-def _merge_continuations(bullets: list) -> list:
-    out = []
-    for b in bullets:
-        if out and _bullet_full_text(out[-1]).rstrip().endswith(_CONTINUATION_ENDINGS):
-            out[-1] = _join_runs(out[-1] + [{'text': ' ', 'gold': False}] + b)
-        else:
-            out.append(b)
-    return out
 
 
 def _placeholder_type(shape):
@@ -366,11 +371,10 @@ def parse_content_slide(slide, scale_x=1.0, scale_y=1.0):
             text_shapes.append(shape)
     text_shapes.sort(key=lambda s: ((s.top or 0), (s.left or 0)))
 
-    # 제목 안의 줄바꿈(<a:br>)은 공백으로 이어 붙인다
-    heading = " ".join(
-        _bullet_full_text(_para_runs(p)) for s in title_shapes for p in s.text_frame.paragraphs
+    # 제목 안의 줄바꿈(<a:br>)·문단은 그 자리에서 줄을 바꾼다 (원본 줄바꿈 위치 유지)
+    heading = "\n".join(
+        line for s in title_shapes for p in s.text_frame.paragraphs for line in _para_lines(p)
     )
-    heading = re.sub(r'\s+', ' ', heading).strip()
 
     paras = [p for s in text_shapes for p in s.text_frame.paragraphs if _para_text(p)]
 
@@ -380,7 +384,6 @@ def parse_content_slide(slide, scale_x=1.0, scale_y=1.0):
         paras = paras[1:]
 
     bullets = [b for p in paras if (b := _para_runs(p))]
-    bullets = _merge_continuations(bullets)
 
     return {
         'heading': heading,
@@ -415,7 +418,6 @@ def parse_before(path: str) -> dict:
     series, lecture_title, pastor = parse_title_slide(all_slides[0])
 
     content_slides = []
-    prev_heading = ""
     for src, slide in enumerate(all_slides[1:], start=2):
         cs = parse_content_slide(slide, scale_x, scale_y)
         heading, bullets, pictures = cs['heading'], cs['bullets'], cs['pictures']
@@ -432,13 +434,7 @@ def parse_before(path: str) -> dict:
         elif pictures:
             kind = 'text_image'
         else:
-            kind = 'text'
-            # 제목이 비어 있으면 앞 슬라이드 제목을 이어서 사용 (완성샘플 방식)
-            if not heading and cs['has_title_shape']:
-                heading = prev_heading
-
-        if kind == 'text' and heading:
-            prev_heading = heading
+            kind = 'text'           # 제목이 비어 있으면 제목 없이 (직접 작업 방식)
 
         content_slides.append({
             "src": src, "kind": kind, "heading": heading,
@@ -456,25 +452,28 @@ def parse_before(path: str) -> dict:
 # ── 텍스트 배치 계산 ──────────────────────────────────────────────────────────
 
 def _heading_layout(heading: str, max_w_in: float):
-    """제목 → (글자크기, 줄 수, 박스 폭, 박스 높이) 인치.
-    한 줄에 아깝게 안 들어가면 34pt까지 줄여 한 줄로, 그래도 길면 두 줄(넘치면 더 작게)."""
+    """제목 → (글자크기, 줄 수, 박스 폭, 박스 높이, 자동줄바꿈) 인치.
+    원본 줄바꿈("\n")은 그대로 두고, 각 줄이 아깝게 안 들어가면 34pt까지 줄여 맞춘다.
+    그래도 길면 자동 줄바꿈(넘치면 더 작게)."""
     inner_w = max_w_in - 2 * HEAD_PAD_X
+    segs = heading.split('\n')
 
     def n_lines(sz):
-        return _count_lines(heading, inner_w * 72 / sz, classic=True)
+        return sum(_count_lines(seg, inner_w * 72 / sz, classic=True) for seg in segs)
 
-    size = next((s for s in (HEAD_PT, 36, 34) if n_lines(s) == 1), None)
+    size = next((s for s in (HEAD_PT, 36, 34) if n_lines(s) == len(segs)), None)
     if size is None:
-        size = next((s for s in (HEAD_PT, 34, 30) if n_lines(s) <= 2), 30)
+        size = next((s for s in (HEAD_PT, 34, 30) if n_lines(s) <= max(2, len(segs))), 30)
     lines = n_lines(size)
-    text_w = _text_em(heading, classic=True) * size / 72
-    if lines == 1:
+    wrap = lines > len(segs)
+    if not wrap:
+        text_w = max(_text_em(seg, classic=True) for seg in segs) * size / 72
         box_w = min(max_w_in, text_w * 1.10 + 2 * HEAD_PAD_X + 0.05)
     else:
         box_w = max_w_in
     line_pt = HEAD_LINE_PT * size / HEAD_PT
     box_h = 2 * HEAD_PAD_Y + lines * line_pt / 72
-    return size, lines, box_w, box_h
+    return size, lines, box_w, box_h, wrap
 
 _WIDTH_SAFETY = 0.95   # 글꼴·렌더러 차이를 감안해 폭을 조금 좁게 잡고 줄 수를 추정
 
@@ -497,52 +496,49 @@ def _fit_size(bullets, width_in, avail_in, sizes=None):
             return size
     return None
 
-def _partition(heights, k):
-    """연속 구간 k개로 나눠 가장 높은 구간을 최소화 → 구간 경계 인덱스 목록."""
-    n = len(heights)
-    pre = [0]
-    for h in heights:
-        pre.append(pre[-1] + h)
-    INF = float('inf')
-    best = [[INF] * (n + 1) for _ in range(k + 1)]
-    cut = [[0] * (n + 1) for _ in range(k + 1)]
-    best[0][0] = 0
-    for j in range(1, k + 1):
-        for i in range(1, n + 1):
-            for m in range(j - 1, i):
-                v = max(best[j - 1][m], pre[i] - pre[m])
-                if v < best[j][i]:
-                    best[j][i], cut[j][i] = v, m
-    bounds, i = [], n
-    for j in range(k, 0, -1):
-        bounds.append((cut[j][i], i))
-        i = cut[j][i]
-    return list(reversed(bounds))
-
 def plan_chunks(bullets, width_in, avail_in):
-    """한 슬라이드에 넣을 수 있으면 [(bullets, size)].
-    32→28pt로도 안 들어갈 때만 높이가 고르게 나뉘도록 분리한다."""
+    """한 슬라이드에 들어가면 [(bullets, size)]. 안 들어가면 32pt 그대로 나눈다.
+    나누는 기준 (직접 작업 방식): 가장 높은 장이 가장 낮게 → 불렛 수가 고르게 →
+    그래도 같으면 앞 장에 불렛을 더 많이 (예: 3+2, 2+1)."""
     if not bullets:
         return [([], BODY_PT_MAX)]
     size = _fit_size(bullets, width_in, avail_in)
     if size:
         return [(bullets, size)]
 
+    n = len(bullets)
     pitch = BODY_PT_MAX * LINE_RATIO
-    heights = [l * pitch + MIN_GAP_RATIO * pitch
-               for l in _bullet_lines(bullets, BODY_PT_MAX, width_in)]
-    for k in range(2, len(bullets) + 1):
-        groups = [bullets[a:b] for a, b in _partition(heights, k)]
-        sizes = [_fit_size(g, width_in, avail_in) for g in groups]
-        if all(sizes):
-            common = min(sizes)   # 나뉜 슬라이드끼리 글자 크기 통일
-            return [(g, common) for g in groups]
+    line_h = [l * pitch for l in _bullet_lines(bullets, BODY_PT_MAX, width_in)]
+    fit_cache = {}
 
-    # 불렛 하나가 너무 길면 크기를 더 줄여서라도 한 장에
+    def fit(a, b):
+        if (a, b) not in fit_cache:
+            fit_cache[(a, b)] = _fit_size(bullets[a:b], width_in, avail_in)
+        return fit_cache[(a, b)]
+
+    for k in range(2, n + 1):
+        if math.comb(n - 1, k - 1) > 20000:
+            break
+        best = None
+        for cuts in itertools.combinations(range(1, n), k - 1):
+            bounds = list(zip((0,) + cuts, cuts + (n,)))
+            if not all(fit(a, b) for a, b in bounds):
+                continue
+            heights = [sum(line_h[a:b]) + (b - a - 1) * MIN_GAP_RATIO * pitch for a, b in bounds]
+            counts = [b - a for a, b in bounds]
+            key = (round(max(heights), 2), max(counts), [-c for c in counts])
+            if best is None or key < best[0]:
+                best = (key, bounds)
+        if best:
+            sizes = [fit(a, b) for a, b in best[1]]
+            common = min(sizes)   # 나뉜 슬라이드끼리 글자 크기 통일
+            return [(bullets[a:b], common) for a, b in best[1]]
+
+    # 불렛 하나가 한 장보다 길면 그 불렛만 글자를 줄여서 한 장에
     out = []
     for b in bullets:
-        s = _fit_size([b], width_in, avail_in, sizes=range(BODY_PT_MIN, 19, -2)) or 20
-        out.append(([b], s))
+        s_ = _fit_size([b], width_in, avail_in, sizes=range(BODY_PT_MAX, 19, -2)) or 20
+        out.append(([b], s_))
     return out
 
 
@@ -616,21 +612,24 @@ def _add_textbox(slide, left, top, width, height,
 
 def _add_heading(slide, heading: str, x_in: float, max_w_in: float) -> float:
     """글자 폭에 맞춘 박스 제목. (박스 아래쪽 y, 박스 오른쪽 x) 인치를 반환."""
-    size, lines, box_w, box_h = _heading_layout(heading, max_w_in)
+    size, lines, box_w, box_h, wrap = _heading_layout(heading, max_w_in)
     box = slide.shapes.add_textbox(Inches(x_in), Inches(HEAD_Y), Inches(box_w), Inches(box_h))
     box.fill.solid()
     box.fill.fore_color.rgb = HEADER_BG
     box.line.fill.background()
     tf = box.text_frame
-    # 한 줄 제목은 줄바꿈 금지 (글꼴 폭이 추정보다 넓어도 박스 밖으로 두 줄이 되지 않게)
-    _plain_frame(tf, anchor=MSO_ANCHOR.MIDDLE, wrap=(lines > 1))
+    # 각 줄이 한 줄에 들어가면 자동 줄바꿈 금지 (글꼴 폭이 추정보다 넓어도 줄이 늘지 않게)
+    _plain_frame(tf, anchor=MSO_ANCHOR.MIDDLE, wrap=wrap)
     tf.margin_left = tf.margin_right = Inches(HEAD_PAD_X)
     p = tf.paragraphs[0]
     p.alignment = PP_ALIGN.LEFT
     p.line_spacing = Pt(HEAD_LINE_PT * size / HEAD_PT)
-    run = p.add_run()
-    run.text = heading
-    _set_font(run, FONT_CLASSIC_MED, size, WHITE, bold=False)
+    for i, seg in enumerate(heading.split('\n')):
+        if i:
+            p.add_line_break()     # 원본 제목의 줄바꿈 위치 그대로
+        run = p.add_run()
+        run.text = seg
+        _set_font(run, FONT_CLASSIC_MED, size, WHITE, bold=False)
     return HEAD_Y + box_h, x_in + box_w
 
 def _bullet_ppr(p, size):
@@ -659,7 +658,7 @@ def _add_body(slide, bullets, size, left_in, right_in, top_in, bottom_in):
     if n > 1:
         gap = min(MAX_GAP_RATIO * pitch, max(MIN_GAP_RATIO * pitch, free * 0.75 / (n - 1)))
     used = text_pt + (n - 1) * gap
-    top_off = max(0.0, (avail_pt - used) * 0.25)
+    top_off = min(TOP_OFFSET_MAX * 72, max(0.0, (avail_pt - used) * 0.25))
 
     box_top = top_in + top_off / 72
     box_h = max(used / 72 + 0.3, bottom_in - box_top)
@@ -731,29 +730,17 @@ def build_title_slide(prs, series: str, lecture_title: str, pastor: str,
                  lecture_title, FONT_CLASSIC_MED, title_pt,
                  bold=False, color=BODY_COLOR, align=PP_ALIGN.CENTER)
 
-    # ── 목사님 이름 (크림색)
-    _add_textbox(slide, Inches(0.5), Inches(4.50), full_w, Inches(0.80),
-                 pastor, FONT_CLASSIC_MED, 36, bold=False, color=PASTOR_COLOR, align=PP_ALIGN.CENTER)
+    # ── 목사님 이름 (크림색, 고운바탕)
+    _add_textbox(slide, Inches(0.5), Inches(4.45), full_w, Inches(0.90),
+                 pastor, FONT_PASTOR, 41, bold=False, color=PASTOR_COLOR, align=PP_ALIGN.CENTER)
     return slide
 
 def build_image_slide(prs, pictures):
-    """이미지 전용 슬라이드: 원본 배치를 그대로 옮기되,
-    아래 1/4을 침범하면 전체를 비율 그대로 줄여 위쪽 3/4 안에 가운데 정렬."""
+    """이미지 전용 슬라이드: 원본 배치를 그대로 옮긴다 (이미지는 화면 아래까지 허용)."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     _add_background(slide)
-    limit = int(Inches(CONTENT_BOTTOM))
-    bottom = max(p['top'] + p['height'] for p in pictures)
-    scale = min(1.0, limit / bottom) if bottom > 0 else 1.0
-    if scale < 1.0:
-        cx = (min(p['left'] for p in pictures)
-              + max(p['left'] + p['width'] for p in pictures)) / 2
-        for pic in pictures:
-            left = int(SLIDE_W) / 2 + (pic['left'] - cx) * scale
-            _place_picture(slide, pic, left, pic['top'] * scale,
-                           pic['width'] * scale, pic['height'] * scale)
-    else:
-        for pic in pictures:
-            _place_picture(slide, pic, pic['left'], pic['top'], pic['width'], pic['height'])
+    for pic in pictures:
+        _place_picture(slide, pic, pic['left'], pic['top'], pic['width'], pic['height'])
     return slide
 
 SW_IN = 13.333   # 슬라이드 폭 (인치)
@@ -774,19 +761,19 @@ def _text_geometry(heading):
     """전체 폭 텍스트 슬라이드의 (본문 폭, 본문 높이) 인치."""
     top = BODY_TOP_NOHEAD
     if heading:
-        _, _, _, box_h = _heading_layout(heading, SW_IN - 2 * HEAD_X)
+        box_h = _heading_layout(heading, SW_IN - 2 * HEAD_X)[3]
         top = HEAD_Y + box_h + BODY_GAP_TOP
     return BODY_RIGHT - BODY_X, BODY_BOTTOM - top
 
 def _image_column(pictures):
     """이미지 열 (side, 기본 폭 인치): 원본 이미지 중심이 오른쪽이면 오른쪽 열.
-    폭은 원본 이미지 폭을 따르되 슬라이드의 35~45% (완성샘플 41~49%)."""
+    폭은 원본 이미지 묶음의 폭을 따르되 슬라이드의 35~50% (직접 작업: 50%)."""
     W = int(SLIDE_W)
     xmin = min(p['left'] for p in pictures)
     xmax = max(p['left'] + p['width'] for p in pictures)
     side = 'right' if (xmin + xmax) / 2 >= W / 2 else 'left'
     width_in = Emu(xmax - xmin).inches
-    width_in = min(max(width_in, SW_IN * 0.35), SW_IN * 0.45)
+    width_in = min(max(width_in, SW_IN * 0.35), SW_IN * 0.5)
     return side, width_in
 
 def _text_image_layout(heading, side, col_w):
@@ -797,17 +784,35 @@ def _text_image_layout(heading, side, col_w):
         'text_left':  BODY_X if side == 'right' else col_w + BODY_X,
         'text_right': col_x - 0.35 if side == 'right' else SW_IN - 0.30,
         'head_x': HEAD_X if side == 'right' else col_w + HEAD_X,
-        'img_top': HEAD_Y, 'body_top': BODY_TOP_NOHEAD,
+        'img_top': 0.0, 'body_top': BODY_TOP_NOHEAD,
     }
     lay['head_max'] = SW_IN - lay['head_x'] - HEAD_X
     if heading:
-        _, _, box_w, box_h = _heading_layout(heading, lay['head_max'])
+        box_w, box_h = _heading_layout(heading, lay['head_max'])[2:4]
         head_bottom = HEAD_Y + box_h
         lay['body_top'] = head_bottom + BODY_GAP_TOP
         # 제목 박스가 이미지 열을 침범하면 이미지는 제목 아래부터 (팀 켈러 슬라이드)
-        if side == 'left' or lay['head_x'] + box_w > col_x - 0.15:
+        if side == 'right' and lay['head_x'] + box_w > col_x - 0.15:
             lay['img_top'] = head_bottom
     return lay
+
+def _tile_pictures(pictures, x, y, w, h, gap=0.05):
+    """영역(인치)을 원본 배치대로 나눈다: 원본에서 가로로 나란하면 가로로,
+    세로로 쌓였으면 세로로. 각 칸 크기는 원본 이미지 크기 비율을 따른다."""
+    if len(pictures) == 1:
+        return [(pictures[0], x, y, w, h)]
+    cx = [p['left'] + p['width'] / 2 for p in pictures]
+    cy = [p['top'] + p['height'] / 2 for p in pictures]
+    row = (max(cx) - min(cx)) >= (max(cy) - min(cy))
+    order = sorted(pictures, key=lambda p: p['left'] if row else p['top'])
+    sizes = [p['width'] if row else p['height'] for p in order]
+    avail = (w if row else h) - gap * (len(order) - 1)
+    tiles, pos = [], (x if row else y)
+    for pic, sz in zip(order, sizes):
+        span = avail * sz / sum(sizes)
+        tiles.append((pic, pos, y, span, h) if row else (pic, x, pos, w, span))
+        pos += span + gap
+    return tiles
 
 def build_text_image_slide(prs, heading, bullets, pictures, size, lay):
     """텍스트 + 이미지: 원본의 좌우 배치를 유지해 텍스트 열 / 이미지 열로 나눈다."""
@@ -816,15 +821,11 @@ def build_text_image_slide(prs, heading, bullets, pictures, size, lay):
     if heading:
         _add_heading(slide, heading, lay['head_x'], lay['head_max'])
 
-    # 이미지 열: 제목 높이부터 화면 3/4 지점까지·옆 끝까지 채움, 여러 장이면 세로로 쌓기
-    ordered = sorted(pictures, key=lambda p: (p['top'], p['left']))
-    gap = 0.08
-    total_h = CONTENT_BOTTOM - lay['img_top']   # 이미지도 아래 1/4은 비움
-    each_h = (total_h - gap * (len(ordered) - 1)) / len(ordered)
-    for i, pic in enumerate(ordered):
-        y = lay['img_top'] + i * (each_h + gap)
-        _place_picture(slide, pic, Inches(lay['col_x']), Inches(y),
-                       Inches(lay['col_w']), Inches(each_h), cover=True)
+    # 이미지 열: 위(제목과 겹치면 제목 아래)부터 화면 아래·옆 끝까지 채움.
+    # 여러 장이면 원본처럼 나란히/세로로 배치 (글자만 아래 1/4을 비우고 이미지는 허용)
+    for pic, x, y, w, h in _tile_pictures(pictures, lay['col_x'], lay['img_top'],
+                                          lay['col_w'], 7.5 - lay['img_top']):
+        _place_picture(slide, pic, Inches(x), Inches(y), Inches(w), Inches(h), cover=True)
 
     _add_body(slide, bullets, size, lay['text_left'], lay['text_right'],
               lay['body_top'], BODY_BOTTOM)
